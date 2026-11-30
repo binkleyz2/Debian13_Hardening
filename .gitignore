@@ -1,0 +1,12 @@
+# backups the script writes
+*.bak
+*.bak.*
+
+# editor / OS cruft
+*.swp
+*~
+.DS_Store
+
+# local scratch
+*.log
+sparams/
