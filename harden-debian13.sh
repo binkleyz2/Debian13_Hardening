@@ -13,7 +13,12 @@
 # USAGE:  sudo ./harden-debian13.sh            # apply hardening (interactive)
 #         sudo ./harden-debian13.sh --plan     # gather inputs, print what WOULD change, exit
 #         sudo ./harden-debian13.sh --check    # read-only audit, report pass/fail
+#         sudo ./harden-debian13.sh --revert   # undo hardening; restore pre-hardening ufw rules
 #         sudo ./harden-debian13.sh --help
+#
+#         --revert restores ufw from a snapshot taken at apply time, or (for boxes
+#         hardened by an older version) from ufw's own reset-time backups. Set
+#         REVERT_YES=yes to skip its confirmation prompt.
 #
 #         Pre-seed any answer via environment variable for unattended rollout:
 #           sudo SSH_PORT=60104 ADMIN_CIDRS="192.168.0.0/24 10.0.0.0/16" \
@@ -72,7 +77,7 @@ backup() {  # backup a file before edit
 }
 
 usage() {
-    sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------------------
@@ -245,15 +250,110 @@ print_plan() {
 }
 
 # ---------------------------------------------------------------------------
+# --revert : undo this script's changes; restore pre-hardening ufw rules
+# ---------------------------------------------------------------------------
+run_revert() {
+    echo "${c_bold}Debian 13 hardening — REVERT${c_rst}"
+    warn "This removes the hardening drop-ins and restores pre-hardening ufw rules."
+    warn "SSH reverts toward its stock config (likely port 22). Keep THIS session OPEN"
+    warn "and make sure you can reach the box on port 22 before closing it."
+    ask_yn 'Proceed with revert?' N REVERT_YES || { info "revert aborted."; return 0; }
+
+    # 1) ufw FIRST, so a reverted SSH port isn't blocked by the firewall
+    info "restoring ufw rules..."
+    local PREHARDEN=/etc/ufw/pre-harden.bak newest newest6
+    if [[ -f "$PREHARDEN/user.rules" ]]; then
+        cp -a "$PREHARDEN/user.rules" /etc/ufw/user.rules
+        [[ -f "$PREHARDEN/user6.rules" ]] && cp -a "$PREHARDEN/user6.rules" /etc/ufw/user6.rules
+        if [[ "$(cat "$PREHARDEN/state" 2>/dev/null)" == active ]]; then
+            ufw --force enable >/dev/null 2>&1 || true
+            info "  restored pre-hardening ufw rules; ufw re-enabled"
+        else
+            ufw disable >/dev/null 2>&1 || true
+            info "  restored pre-hardening ufw rules; ufw was inactive before, left disabled"
+        fi
+    else
+        # fallback: ufw's own reset-time backups (user.rules.<timestamp>) — fixes
+        # boxes hardened by an older version that didn't take a snapshot.
+        newest="$(ls -1t /etc/ufw/user.rules.* 2>/dev/null | head -1 || true)"
+        if [[ -n "$newest" ]]; then
+            warn "  no pre-harden snapshot; restoring ufw's own reset backup:"
+            warn "    $newest"
+            cp -a "$newest" /etc/ufw/user.rules
+            newest6="$(ls -1t /etc/ufw/user6.rules.* 2>/dev/null | head -1 || true)"
+            [[ -n "$newest6" ]] && cp -a "$newest6" /etc/ufw/user6.rules
+            ufw --force enable >/dev/null 2>&1 || true
+            warn "  restored — VERIFY it is what you expect: ufw status numbered"
+        else
+            warn "  no ufw backups found; leaving ufw as-is. Review: ufw status numbered"
+        fi
+    fi
+
+    # 2) fail2ban
+    rm -f /etc/fail2ban/jail.local
+    systemctl disable --now fail2ban >/dev/null 2>&1 || true
+    info "fail2ban disabled; jail.local removed"
+
+    # 3) unattended-upgrades / needrestart
+    rm -f /etc/apt/apt.conf.d/52unattended-upgrades-local
+    printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' \
+        > /etc/apt/apt.conf.d/20auto-upgrades
+    local uubak
+    uubak="$(ls -1t /etc/apt/apt.conf.d/50unattended-upgrades.bak.* 2>/dev/null | head -1 || true)"
+    [[ -n "$uubak" ]] && cp -a "$uubak" /etc/apt/apt.conf.d/50unattended-upgrades \
+        && info "  restored 50unattended-upgrades from backup"
+    rm -f /etc/needrestart/conf.d/50-autorestart.conf
+    info "automatic updates disabled"
+
+    # 4) sysctl
+    rm -f /etc/sysctl.d/60-hardening.conf
+    sysctl --system >/dev/null 2>&1 || true
+    info "sysctl drop-in removed (reboot to fully clear already-applied values)"
+
+    # 5) auditd baseline rules
+    rm -f /etc/audit/rules.d/99-hardening.rules
+    command -v augenrules >/dev/null 2>&1 && augenrules --load >/dev/null 2>&1 || true
+    info "auditd baseline rules removed"
+
+    # 6) misc perms/files
+    rm -f /etc/security/limits.d/99-no-coredumps.conf
+    chmod 644 /etc/crontab 2>/dev/null || true
+    chmod 755 /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.d 2>/dev/null || true
+    chmod 755 /etc/ssh/sshd_config.d 2>/dev/null || true
+    info "core-dump / cron / sshd-dir changes reverted"
+
+    # 7) SSH LAST — reverts toward stock (likely port 22)
+    if [[ -f /etc/ssh/sshd_config.d/50-hardening.conf ]]; then
+        rm -f /etc/ssh/sshd_config.d/50-hardening.conf
+        if sshd -t 2>/dev/null; then
+            systemctl reload ssh
+            warn "SSH reverted to stock — new logins use the DEFAULT port (likely 22)."
+        else
+            warn "sshd -t failed after removing the drop-in; NOT reloaded — inspect /etc/ssh."
+        fi
+    fi
+
+    echo
+    info "Revert done. Left in place (remove by hand if you want them gone):"
+    echo "  - installed packages (fail2ban auditd needrestart unattended-upgrades ufw):"
+    echo "      apt-get purge -y <pkg> ; apt-get autoremove -y"
+    echo "  - passwordless sudo: /etc/sudoers.d/<user>, if you added one"
+    echo "  - WGDashboard: /opt/WGDashboard and its systemd unit, if installed"
+    echo "  - CUPS stays disabled; re-enable with: systemctl enable --now cups"
+    warn "VERIFY before closing this session:  ufw status numbered  &&  ss -tlnp | grep -i ssh"
+}
+
+# ---------------------------------------------------------------------------
 # argument dispatch
 # ---------------------------------------------------------------------------
 MODE=apply
 case "${1:-}" in
-    --check|-c) MODE=check ;;
-    --plan|-p)  MODE=plan ;;
-    --help|-h)  usage; exit 0 ;;
-    "")         : ;;
-    *)          die "unknown option: $1 (use --plan, --check or --help)" ;;
+    --check|-c)  MODE=check ;;
+    --plan|-p)   MODE=plan ;;
+    --revert|-r) MODE=revert ;;
+    --help|-h)   usage; exit 0 ;;
+    "")          : ;;
+    *)           die "unknown option: $1 (use --plan, --check, --revert or --help)" ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -264,6 +364,10 @@ esac
 if [[ "$MODE" == check ]]; then
     echo "${c_bold}Debian 13 hardening — verification (read-only)${c_rst}"
     if run_checks; then exit 0; else exit 1; fi
+fi
+if [[ "$MODE" == revert ]]; then
+    run_revert
+    exit 0
 fi
 if [[ -r /etc/os-release ]]; then
     . /etc/os-release
@@ -422,6 +526,17 @@ fi
 # ===========================================================================
 info "configuring ufw..."
 DEBIAN_FRONTEND=noninteractive apt-get install -y ufw >/dev/null
+# snapshot existing ufw rules BEFORE reset so --revert can restore them.
+# Keep the FIRST (truly pre-hardening) snapshot; don't clobber it on re-runs.
+PREHARDEN=/etc/ufw/pre-harden.bak
+if [[ -d /etc/ufw && ! -e "$PREHARDEN/user.rules" ]]; then
+    install -d -m 0750 "$PREHARDEN"
+    cp -a /etc/ufw/user.rules  "$PREHARDEN/" 2>/dev/null || true
+    cp -a /etc/ufw/user6.rules "$PREHARDEN/" 2>/dev/null || true
+    ufw status 2>/dev/null | grep -q "Status: active" \
+        && echo active > "$PREHARDEN/state" || echo inactive > "$PREHARDEN/state"
+    info "  pre-hardening ufw rules snapshotted to $PREHARDEN (restorable via --revert)"
+fi
 ufw --force reset >/dev/null
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null

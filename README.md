@@ -38,12 +38,24 @@ passwords) and the WireGuard tunnel itself (interface + peers).
 sudo ./harden-debian13.sh            # apply (interactive prompts)
 sudo ./harden-debian13.sh --plan     # gather inputs, print what WOULD change, exit
 sudo ./harden-debian13.sh --check     # read-only audit; exit 1 if any check FAILs
+sudo ./harden-debian13.sh --revert   # undo hardening; restore pre-hardening ufw rules
 sudo ./harden-debian13.sh --help
 ```
 
-Three modes: `--plan` (before — preview resolved actions), apply, `--check`
-(after — verify). `--check` exits non-zero on any failure, so it can gate a
-provisioning run.
+Four modes: `--plan` (before — preview resolved actions), apply, `--check`
+(after — verify), and `--revert` (undo). `--check` exits non-zero on any failure,
+so it can gate a provisioning run.
+
+### Reverting a box
+
+`--revert` removes the script's drop-ins, disables the services it enabled, undoes
+the permission changes, and **restores the firewall**. On apply it snapshots your
+existing ufw rules to `/etc/ufw/pre-harden.bak` first; `--revert` restores from
+that, or — for boxes hardened by an older version — falls back to ufw's own
+reset-time backups (`/etc/ufw/user.rules.<timestamp>`). It leaves installed
+packages, any passwordless-sudo file, and WGDashboard in place (remove by hand).
+Set `REVERT_YES=yes` to skip the confirmation prompt. As with apply, keep your
+current session open and verify SSH/ufw before closing it.
 
 ### Unattended / fleet rollout
 
