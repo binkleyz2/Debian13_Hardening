@@ -28,6 +28,12 @@ Applied as drop-in config files (idempotent; existing files are backed up to
   dir, disables CUPS, checks AppArmor and time sync, optional passwordless sudo for an
   admin user (validated with `visudo`), optional Lynis audit, and an optional
   [WGDashboard](https://github.com/donaldzou/WGDashboard) web UI install.
+- **container stack** *(optional — conveniences, not hardening)* — Docker CE from
+  the official repo plus a `docker compose` stack in `/opt/server-stack`:
+  [Portainer CE](https://www.portainer.io/) (Docker web UI),
+  [Uptime Kuma](https://github.com/louislam/uptime-kuma) (monitoring), and
+  [ntfy](https://ntfy.sh/) (push notifications for Kuma alerts). See
+  [Container stack](#container-stack) for the firewall caveat.
 
 **Not** handled: your SSH public keys (set those up yourself — the script disables
 passwords) and the WireGuard tunnel itself (interface + peers).
@@ -79,7 +85,36 @@ sudo SSH_PORT=60104 ADMIN_CIDRS="192.168.0.0/24 10.0.0.0/16" \
 | `ADMIN_USER` | grant this user passwordless sudo (NOPASSWD ALL) |
 | `INSTALL_WGDASH` / `WGDASH_PORT` | install WGDashboard and its web UI port |
 | `REBOOT_TIME` / `UU_MAIL` / `SEC_ONLY` | auto-reboot time, failure email, security-only updates |
+| `INSTALL_DOCKER` | `Y` to install Docker CE (implied if any tool below is selected) |
+| `INSTALL_PORTAINER` / `INSTALL_KUMA` / `INSTALL_NTFY` | select the container tools |
+| `STACK_BIND` | bind address for the tools' ports (`127.0.0.1` default, or `0.0.0.0`) |
+| `PORTAINER_PORT` / `KUMA_PORT` / `NTFY_PORT` | ports (default `9443` / `3001` / `8080`) |
+| `NTFY_BASEURL` | public base URL clients use to reach ntfy |
+| `DOCKER_GROUP` | `Y` to add `ADMIN_USER` to the (root-equivalent) docker group |
 | `ASSUME_YES` | take defaults for any unanswered prompt (non-interactive) |
+
+## Container stack
+
+Optional, and purely a convenience to save post-build installs — it is **not** part
+of the hardening. Selecting any of Portainer / Uptime Kuma / ntfy pulls in Docker CE
+and writes a `docker compose` stack to `/opt/server-stack`. Uptime Kuma reaches ntfy
+over the internal compose network (`http://ntfy/`), so Kuma can fire alerts to ntfy
+out of the box; the script auto-creates an ntfy `alerts` user with rw on the
+`monitoring` topic and prints its password/token once.
+
+**Docker bypasses ufw.** A published container port is inserted into iptables ahead
+of ufw's rules, so ufw will *not* filter it. The script handles this by where it
+**binds** the ports (`STACK_BIND`):
+
+- `127.0.0.1` (default) — ports are on loopback only; reach them with an SSH tunnel,
+  e.g. `ssh -p <sshport> -L 9443:127.0.0.1:9443 user@host`. Nothing is exposed.
+- `0.0.0.0` — ports are on all interfaces. Use this **only** when an upstream/edge
+  firewall controls access (e.g. a **Hostinger cloud firewall**), which filters
+  traffic before it reaches the VPS and Docker. Allow only your admin/home network
+  to the stack ports there; the script prints the exact port list at the end.
+
+`--revert` stops the stack (`docker compose down`) but keeps Docker, images, and the
+named data volumes. Purge data with `docker compose down -v`.
 
 ## Safety
 

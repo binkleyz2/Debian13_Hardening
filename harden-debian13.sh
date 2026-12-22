@@ -26,6 +26,12 @@
 #                INSTALL_WGDASH=yes WGDASH_PORT=10086 ASSUME_YES=1 \
 #                ./harden-debian13.sh
 #
+#         Optional container stack (conveniences, NOT hardening): add Docker +
+#         Portainer / Uptime Kuma / ntfy with INSTALL_DOCKER / INSTALL_PORTAINER /
+#         INSTALL_KUMA / INSTALL_NTFY. STACK_BIND sets the bind address: 127.0.0.1
+#         (default; SSH-tunnel to reach) or 0.0.0.0 (publishes PAST ufw — filter at
+#         an edge/cloud firewall such as Hostinger). See README for details.
+#
 #         --check changes nothing; it exits 0 if no FAIL items, 1 otherwise,
 #         so it can gate a provisioning run.
 #
@@ -77,7 +83,7 @@ backup() {  # backup a file before edit
 }
 
 usage() {
-    sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # ---------------------------------------------------------------------------
@@ -170,6 +176,21 @@ run_checks() {
             && pass "auditd active" || warnc "auditd not active"
     fi
 
+    if command -v docker >/dev/null 2>&1; then
+        echo "${c_bold}container stack${c_rst}"
+        systemctl is-active --quiet docker 2>/dev/null && pass "docker active" || warnc "docker not active"
+        local running; running="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+        for c in portainer uptime-kuma ntfy; do
+            if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
+                grep -qx "$c" <<<"$running" && pass "$c running" || warnc "$c present but not running"
+            fi
+        done
+        # warn if any stack port is exposed on all interfaces (relies on an edge firewall)
+        if docker ps --format '{{.Ports}}' 2>/dev/null | grep -qE '0\.0\.0\.0:'; then
+            warnc "stack port(s) bound to 0.0.0.0 — ensure an edge/cloud firewall filters them (ufw does not)"
+        fi
+    fi
+
     echo
     printf '%sChecks:%s %sPASS %d%s  %sWARN %d%s  %sFAIL %d%s\n' \
         "$c_bold" "$c_rst" "$cg" "$P" "$c0" "$cy" "$W" "$c0" "$cr" "$F" "$c0"
@@ -244,6 +265,23 @@ print_plan() {
     [[ "$DO_LYNIS" == "Y" ]] && echo "   install + run Lynis audit"
     echo
 
+    if [[ "$DO_DOCKER" == "Y" ]]; then
+        echo "${b}7. container stack${r}  ${y}(optional conveniences, not hardening)${r}"
+        echo "   install Docker CE (official repo) + compose plugin; enable IPv4 forwarding"
+        [[ -n "$DOCKER_GROUP_USER" ]] && echo "   ${y}add $DOCKER_GROUP_USER to docker group (root-equivalent)${r}"
+        echo "   write /opt/server-stack/docker-compose.yml and 'docker compose up -d':"
+        [[ "$DO_PORTAINER" == "Y" ]] && echo "     portainer   -> ${STACK_BIND}:${PORTAINER_PORT} (HTTPS; mounts docker.sock)"
+        [[ "$DO_KUMA" == "Y" ]]      && echo "     uptime-kuma -> ${STACK_BIND}:${KUMA_PORT}"
+        [[ "$DO_NTFY" == "Y" ]]      && echo "     ntfy        -> ${STACK_BIND}:${NTFY_PORT} (base URL ${NTFY_BASEURL}; auth deny-all + 'alerts' user)"
+        if [[ "$STACK_BIND" == "0.0.0.0" ]]; then
+            echo "   ${y}bind 0.0.0.0: Docker publishes these PAST ufw — control access at your"
+            echo "   edge/cloud firewall (e.g. Hostinger). ufw rules do NOT filter them.${r}"
+        else
+            echo "   bind ${STACK_BIND}: reachable only via SSH tunnel (ufw/edge firewall not needed)"
+        fi
+        echo
+    fi
+
     echo "${b}Not touched:${r} your SSH public keys (set those up yourself), and the WireGuard"
     echo "tunnel itself (wg0 + peers). On apply, every changed file is backed up as *.bak.<ts>."
     echo "Re-run without --plan to apply."
@@ -258,6 +296,13 @@ run_revert() {
     warn "SSH reverts toward its stock config (likely port 22). Keep THIS session OPEN"
     warn "and make sure you can reach the box on port 22 before closing it."
     ask_yn 'Proceed with revert?' N REVERT_YES || { info "revert aborted."; return 0; }
+
+    # 0) optional container stack — stop containers (data volumes kept)
+    if command -v docker >/dev/null 2>&1 && [[ -f /opt/server-stack/docker-compose.yml ]]; then
+        info "stopping server-stack containers..."
+        ( cd /opt/server-stack && docker compose down >/dev/null 2>&1 ) || true
+        info "  containers stopped; images, named volumes and /opt/server-stack kept"
+    fi
 
     # 1) ufw FIRST, so a reverted SSH port isn't blocked by the firewall
     info "restoring ufw rules..."
@@ -339,6 +384,9 @@ run_revert() {
     echo "      apt-get purge -y <pkg> ; apt-get autoremove -y"
     echo "  - passwordless sudo: /etc/sudoers.d/<user>, if you added one"
     echo "  - WGDashboard: /opt/WGDashboard and its systemd unit, if installed"
+    echo "  - container stack: Docker, images, named volumes and /opt/server-stack kept."
+    echo "      purge data:  cd /opt/server-stack && docker compose down -v"
+    echo "      remove Docker: apt-get purge -y docker-ce docker-ce-cli containerd.io"
     echo "  - CUPS stays disabled; re-enable with: systemctl enable --now cups"
     warn "VERIFY before closing this session:  ufw status numbered  &&  ss -tlnp | grep -i ssh"
 }
@@ -434,6 +482,48 @@ DO_CUPS=Y; ask_yn 'Disable CUPS printing service if present?' Y DISABLE_CUPS || 
 DO_AUDITD=Y; ask_yn 'Install auditd with a baseline audit ruleset?' Y INSTALL_AUDITD || DO_AUDITD=N
 DO_LYNIS=N; ask_yn 'Install and run Lynis audit at the end?' N RUN_LYNIS && DO_LYNIS=Y
 
+# ---- optional container stack: Docker + Portainer + Uptime Kuma + ntfy ----
+# These are conveniences, NOT hardening. Each tool below runs as a container
+# and needs Docker. Access is controlled by where you BIND the published ports:
+#   127.0.0.1  -> localhost only; reach via SSH tunnel (safe default)
+#   0.0.0.0    -> all interfaces; Docker PUBLISHES PAST ufw, so you MUST filter
+#                 at an upstream/edge firewall (e.g. a Hostinger cloud firewall)
+DO_DOCKER=N
+# allow env-driven rollout: selecting any tool implies Docker
+for _v in INSTALL_PORTAINER INSTALL_KUMA INSTALL_NTFY; do
+    case "${!_v:-}" in [Yy]*|1|true) DO_DOCKER=Y ;; esac
+done
+ask_yn 'Install Docker CE (optional; enables the container tools below)?' N INSTALL_DOCKER && DO_DOCKER=Y
+
+DO_PORTAINER=N; DO_KUMA=N; DO_NTFY=N
+# keep any env-provided values (ask() reads the same-named var); default to empty
+STACK_BIND="${STACK_BIND:-}"; PORTAINER_PORT="${PORTAINER_PORT:-}"
+KUMA_PORT="${KUMA_PORT:-}"; NTFY_PORT="${NTFY_PORT:-}"; NTFY_BASEURL="${NTFY_BASEURL:-}"
+DOCKER_GROUP_USER=""
+if [[ "$DO_DOCKER" == "Y" ]]; then
+    ask_yn '  Portainer CE (Docker management web UI)?' Y INSTALL_PORTAINER && DO_PORTAINER=Y
+    ask_yn '  Uptime Kuma (uptime/endpoint monitoring)?' Y INSTALL_KUMA && DO_KUMA=Y
+    ask_yn '  ntfy (push-notification server for Uptime Kuma alerts)?' Y INSTALL_NTFY && DO_NTFY=Y
+    STACK_BIND="$(ask '  Bind address for the web UIs (127.0.0.1 = localhost + SSH tunnel; 0.0.0.0 = all interfaces, filter at edge/cloud firewall)' '127.0.0.1' STACK_BIND)"
+    [[ "$STACK_BIND" =~ ^[0-9.]+$ ]] || die "invalid bind address: $STACK_BIND"
+    [[ "$DO_PORTAINER" == "Y" ]] && PORTAINER_PORT="$(ask '    Portainer HTTPS port' '9443' PORTAINER_PORT)"
+    [[ "$DO_KUMA" == "Y" ]]      && KUMA_PORT="$(ask '    Uptime Kuma port' '3001' KUMA_PORT)"
+    if [[ "$DO_NTFY" == "Y" ]]; then
+        NTFY_PORT="$(ask '    ntfy port' '8080' NTFY_PORT)"
+        NTFY_BASEURL="$(ask '    ntfy base URL (how clients reach it)' "http://${PRIMARY_IP:-localhost}:${NTFY_PORT}" NTFY_BASEURL)"
+    fi
+    for _p in "$PORTAINER_PORT" "$KUMA_PORT" "$NTFY_PORT"; do
+        [[ -z "$_p" ]] && continue
+        [[ "$_p" =~ ^[0-9]+$ ]] && (( _p >= 1 && _p <= 65535 )) || die "invalid stack port: $_p"
+    done
+    if [[ -n "$ADMIN_USER" ]]; then
+        ask_yn "  Add $ADMIN_USER to the docker group (root-equivalent; run docker without sudo)?" N DOCKER_GROUP \
+            && DOCKER_GROUP_USER="$ADMIN_USER"
+    fi
+    # Docker requires IPv4 forwarding; align the sysctl drop-in so it isn't flipped off
+    if [[ "$ROUTES" != "Y" ]]; then ROUTES=Y; info "  (enabling IPv4 forwarding: Docker requires it)"; fi
+fi
+
 echo
 info "Summary:"
 cat <<SUM
@@ -452,6 +542,10 @@ cat <<SUM
     Disable CUPS........ $DO_CUPS
     Install auditd...... $DO_AUDITD
     Run Lynis........... $DO_LYNIS
+    Docker CE........... $DO_DOCKER$( [[ "$DO_DOCKER" == "Y" ]] && echo " (bind ${STACK_BIND})" )
+    Portainer.......... $( [[ "$DO_PORTAINER" == "Y" ]] && echo "yes (:$PORTAINER_PORT)" || echo "no" )
+    Uptime Kuma........ $( [[ "$DO_KUMA" == "Y" ]] && echo "yes (:$KUMA_PORT)" || echo "no" )
+    ntfy............... $( [[ "$DO_NTFY" == "Y" ]] && echo "yes (:$NTFY_PORT)" || echo "no" )
 SUM
 echo
 if [[ "$MODE" == plan ]]; then
@@ -854,6 +948,118 @@ if [[ "$DO_LYNIS" == "Y" ]]; then
 fi
 
 # ===========================================================================
+# 7) optional container stack: Docker CE + Portainer + Uptime Kuma + ntfy
+# ===========================================================================
+if [[ "$DO_DOCKER" == "Y" ]]; then
+    info "installing Docker CE (official repo; external fetch)..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl >/dev/null
+    install -m 0755 -d /etc/apt/keyrings
+    if [[ ! -s /etc/apt/keyrings/docker.asc ]]; then
+        curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+        chmod a+r /etc/apt/keyrings/docker.asc
+    fi
+    codename="$(. /etc/os-release && echo "${VERSION_CODENAME:-trixie}")"
+    # Docker may lag a new Debian release; fall back to bookworm packages if the suite is missing
+    if ! curl -fsSL -o /dev/null "https://download.docker.com/linux/debian/dists/${codename}/Release"; then
+        warn "  Docker repo has no '${codename}' suite yet — falling back to 'bookworm'"
+        codename=bookworm
+    fi
+    arch="$(dpkg --print-architecture)"
+    echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${codename} stable" \
+        > /etc/apt/sources.list.d/docker.list
+    apt-get update >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+    systemctl enable --now docker >/dev/null 2>&1 || true
+    info "Docker installed: $(docker --version 2>/dev/null || echo '?')"
+
+    if [[ -n "$DOCKER_GROUP_USER" ]]; then
+        usermod -aG docker "$DOCKER_GROUP_USER" 2>/dev/null \
+            && warn "  added $DOCKER_GROUP_USER to docker group (root-equivalent); they must re-login"
+    fi
+
+    STACK_DIR=/opt/server-stack
+    install -d -m 0750 "$STACK_DIR"
+    COMPOSE="$STACK_DIR/docker-compose.yml"
+    backup "$COMPOSE"
+    {
+        echo "# managed by harden-debian13.sh — $(date -Is)"
+        echo "name: server-stack"
+        echo "services:"
+        if [[ "$DO_PORTAINER" == "Y" ]]; then
+cat <<YAML
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "${STACK_BIND}:${PORTAINER_PORT}:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+YAML
+        fi
+        if [[ "$DO_KUMA" == "Y" ]]; then
+cat <<YAML
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    container_name: uptime-kuma
+    restart: unless-stopped
+    ports:
+      - "${STACK_BIND}:${KUMA_PORT}:3001"
+    volumes:
+      - uptime_kuma:/app/data
+YAML
+        fi
+        if [[ "$DO_NTFY" == "Y" ]]; then
+cat <<YAML
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: ntfy
+    command: serve
+    restart: unless-stopped
+    environment:
+      - NTFY_BASE_URL=${NTFY_BASEURL}
+      - NTFY_AUTH_FILE=/var/lib/ntfy/user.db
+      - NTFY_AUTH_DEFAULT_ACCESS=deny-all
+      - NTFY_CACHE_FILE=/var/lib/ntfy/cache.db
+    ports:
+      - "${STACK_BIND}:${NTFY_PORT}:80"
+    volumes:
+      - ntfy_data:/var/lib/ntfy
+      - ntfy_etc:/etc/ntfy
+YAML
+        fi
+        echo "volumes:"
+        [[ "$DO_PORTAINER" == "Y" ]] && echo "  portainer_data:"
+        [[ "$DO_KUMA" == "Y" ]]      && echo "  uptime_kuma:"
+        if [[ "$DO_NTFY" == "Y" ]]; then echo "  ntfy_data:"; echo "  ntfy_etc:"; fi
+    } > "$COMPOSE"
+    chmod 0640 "$COMPOSE"
+    info "wrote $COMPOSE"
+
+    ( cd "$STACK_DIR" && docker compose pull -q >/dev/null 2>&1 || true; docker compose up -d ) \
+        && info "container stack started" \
+        || warn "docker compose up reported an error — check: cd $STACK_DIR && docker compose ps"
+
+    # ntfy: create an 'alerts' user + token so Uptime Kuma can publish (auth is deny-all)
+    NTFY_PW=""; NTFY_TOKEN=""
+    if [[ "$DO_NTFY" == "Y" ]]; then
+        sleep 3
+        NTFY_PW="$(openssl rand -base64 18 2>/dev/null | tr -dc 'A-Za-z0-9' | cut -c1-20)"
+        if [[ -n "$NTFY_PW" ]] && docker exec -e NTFY_PASSWORD="$NTFY_PW" ntfy ntfy user add --role=user alerts >/dev/null 2>&1; then
+            docker exec ntfy ntfy access alerts 'monitoring' rw >/dev/null 2>&1 || true
+            NTFY_TOKEN="$(docker exec ntfy ntfy token add alerts 2>/dev/null | grep -oE 'tk_[A-Za-z0-9]+' | head -1 || true)"
+            info "  ntfy user 'alerts' created with rw on topic 'monitoring'"
+        else
+            NTFY_PW=""
+            warn "  could not auto-create the ntfy user — create one by hand (see notes below)"
+        fi
+    fi
+fi
+
+# ===========================================================================
 # done
 # ===========================================================================
 echo
@@ -884,4 +1090,37 @@ ${c_bold}WGDashboard:${c_rst} web UI at http://${PRIMARY_IP:-<this-host>}:${WGDA
   - Do NOT set app_ip to a CIDR; it is a bind address (0.0.0.0), access is controlled by ufw.
   - This installed WireGuard too, but not a tunnel — create wg0 and peers from the dashboard.
 WGD
+fi
+
+if [[ "$DO_DOCKER" == "Y" ]]; then
+echo
+echo "${c_bold}Container stack (/opt/server-stack):${c_rst}"
+echo "  Manage with:  cd /opt/server-stack && docker compose ps|logs|up -d|down"
+if [[ "$STACK_BIND" == "0.0.0.0" ]]; then
+    echo
+    echo "  ${c_yel}These ports are published on ALL interfaces and bypass ufw.${c_rst}"
+    echo "  Allow ONLY your home network to them in the Hostinger cloud firewall:"
+    [[ "$DO_PORTAINER" == "Y" ]] && echo "      TCP ${PORTAINER_PORT}   (Portainer)"
+    [[ "$DO_KUMA" == "Y" ]]      && echo "      TCP ${KUMA_PORT}   (Uptime Kuma)"
+    [[ "$DO_NTFY" == "Y" ]]      && echo "      TCP ${NTFY_PORT}   (ntfy)"
+    echo "  Everything else should stay blocked at the edge. ufw still guards SSH etc."
+else
+    echo "  Bound to ${STACK_BIND} — reach them with an SSH tunnel, e.g.:"
+    [[ "$DO_PORTAINER" == "Y" ]] && echo "      ssh -p ${SSH_PORT} -L ${PORTAINER_PORT}:127.0.0.1:${PORTAINER_PORT} <user>@${PRIMARY_IP:-host}"
+fi
+echo
+[[ "$DO_PORTAINER" == "Y" ]] && echo "  Portainer:   https://<reachable-host>:${PORTAINER_PORT} — set the admin password within 5 min of first start, or the container locks."
+[[ "$DO_KUMA" == "Y" ]]      && echo "  Uptime Kuma: http://<reachable-host>:${KUMA_PORT} — create your admin account on first load."
+if [[ "$DO_NTFY" == "Y" ]]; then
+    echo "  ntfy:        base URL ${NTFY_BASEURL} (auth is deny-all)."
+    if [[ -n "$NTFY_PW" ]]; then
+        echo "     user 'alerts' password: ${c_bold}${NTFY_PW}${c_rst}  ${c_yel}(shown ONCE — save it now)${c_rst}"
+        [[ -n "$NTFY_TOKEN" ]] && echo "     access token:           ${c_bold}${NTFY_TOKEN}${c_rst}"
+    else
+        echo "     create a publisher by hand:"
+        echo "        docker exec -it ntfy ntfy user add --role=user alerts"
+        echo "        docker exec ntfy ntfy access alerts 'monitoring' rw"
+    fi
+    [[ "$DO_KUMA" == "Y" ]] && echo "     In Uptime Kuma, add an 'ntfy' notification: server URL http://ntfy/ (container net), topic 'monitoring', with the username/password or token above."
+fi
 fi
