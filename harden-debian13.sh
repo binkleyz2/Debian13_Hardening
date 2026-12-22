@@ -106,6 +106,7 @@ run_checks() {
     eq x11forwarding no
     eq compression no
     eq debianbanner no
+    eq loglevel VERBOSE
     local port macs
     port="$(sv port)"
     [[ "$port" == 22 || -z "$port" ]] && warnc "SSH on default/unknown port (${port:-?})" || pass "SSH port $port"
@@ -146,6 +147,7 @@ run_checks() {
     sy kernel.dmesg_restrict 1
     sy fs.suid_dumpable 0
     syge kernel.kptr_restrict 1
+    sy kernel.sysrq 0
 
     echo "${c_bold}misc${c_rst}"
     systemctl is-active --quiet cups 2>/dev/null && warnc "CUPS running" || pass "CUPS not running"
@@ -157,6 +159,10 @@ run_checks() {
     if systemctl list-unit-files 2>/dev/null | grep -q '^wg-dashboard'; then
         systemctl is-active --quiet wg-dashboard 2>/dev/null \
             && pass "WGDashboard service active" || warnc "WGDashboard service not active"
+    fi
+    if dpkg -s auditd >/dev/null 2>&1; then
+        systemctl is-active --quiet auditd 2>/dev/null \
+            && pass "auditd active" || warnc "auditd not active"
     fi
 
     echo
@@ -178,6 +184,7 @@ print_plan() {
     echo "     Port $SSH_PORT; PasswordAuthentication no; PermitRootLogin no;"
     echo "     AuthenticationMethods publickey; MaxAuthTries 3; LoginGraceTime 30;"
     echo "     RequiredRSASize 3072; strong MACs; X11/Compression/DebianBanner off;"
+    echo "     LogLevel VERBOSE; MaxSessions 4;"
     [[ "$DISABLE_FWD" == "Y" ]] && echo "     DisableForwarding yes" \
         || echo "     AllowAgentForwarding no (TCP forwarding left ON for tunnels)"
     echo "   validate with 'sshd -t', then reload ssh (rolls back on failure)"
@@ -218,12 +225,14 @@ print_plan() {
     echo
 
     echo "${b}5. sysctl${r}"
-    echo "   write /etc/sysctl.d/60-hardening.conf; sysctl --system"
+    echo "   write /etc/sysctl.d/60-hardening.conf (incl. kernel.sysrq=0); sysctl --system"
     [[ "$ROUTES" == "Y" ]] && echo "   net.ipv4.ip_forward = 1 (routing / VPN gateway)" \
         || echo "   net.ipv4.ip_forward = 0 (no forwarding)"
     echo
 
     echo "${b}6. misc${r}"
+    [[ "$DO_AUDITD" == "Y" ]] && echo "   install auditd + baseline audit rules"
+    echo "   disable core dumps; restrict cron dirs to root; lock /etc/ssh/sshd_config.d to root"
     [[ "$DO_CUPS" == "Y" ]] && echo "   disable CUPS if present"
     [[ -n "$ADMIN_USER" ]] && echo "   write /etc/sudoers.d/$ADMIN_USER (NOPASSWD ALL; visudo-validated)"
     [[ "$INSTALL_WGDASH" == "Y" ]] && echo "   ${y}install WGDashboard to /opt (external fetch: GitHub/PyPI); web UI port $WGDASH_PORT${r}"
@@ -318,6 +327,7 @@ UU_MAIL="$(ask 'Email address for upgrade failure alerts (blank = none; needs an
 SEC_ONLY=N; ask_yn 'Limit auto-updates to SECURITY only (vs all stable updates)?' N SEC_ONLY && SEC_ONLY=Y
 
 DO_CUPS=Y; ask_yn 'Disable CUPS printing service if present?' Y DISABLE_CUPS || DO_CUPS=N
+DO_AUDITD=Y; ask_yn 'Install auditd with a baseline audit ruleset?' Y INSTALL_AUDITD || DO_AUDITD=N
 DO_LYNIS=N; ask_yn 'Install and run Lynis audit at the end?' N RUN_LYNIS && DO_LYNIS=Y
 
 echo
@@ -336,6 +346,7 @@ cat <<SUM
     Upgrade alerts to... ${UU_MAIL:-<none>}
     Security-only updates $SEC_ONLY
     Disable CUPS........ $DO_CUPS
+    Install auditd...... $DO_AUDITD
     Run Lynis........... $DO_LYNIS
 SUM
 echo
@@ -377,7 +388,9 @@ backup "$SSHD_DROPIN"
     echo "AuthenticationMethods publickey"
     echo "PermitEmptyPasswords no"
     echo "MaxAuthTries 3"
+    echo "MaxSessions 4"
     echo "LoginGraceTime 30"
+    echo "LogLevel VERBOSE"
     echo "RequiredRSASize 3072"
     echo "X11Forwarding no"
     echo "Compression no"
@@ -419,8 +432,8 @@ if [[ -n "$ADMIN_CIDRS" ]]; then
         info "  SSH $SSH_PORT allowed from $cidr"
     done
 else
-    warn "no admin CIDRs given — allowing SSH from ANYWHERE"
-    ufw allow "$SSH_PORT"/tcp >/dev/null
+    warn "no admin CIDRs given — SSH open to ANYWHERE, rate-limited"
+    ufw limit "$SSH_PORT"/tcp >/dev/null
 fi
 
 if [[ "$OPEN_WEB" == "Y" ]]; then
@@ -493,6 +506,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y unattended-upgrades apt-listch
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
 EOF
 
 UU_LOCAL=/etc/apt/apt.conf.d/52unattended-upgrades-local
@@ -555,6 +569,7 @@ net.ipv4.conf.default.send_redirects = 0
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
 net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
 net.ipv4.conf.all.log_martians = 1
 net.ipv4.conf.default.log_martians = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
@@ -564,6 +579,7 @@ kernel.randomize_va_space = 2
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
 kernel.yama.ptrace_scope = 1
+kernel.sysrq = 0
 kernel.unprivileged_bpf_disabled = 1
 net.core.bpf_jit_harden = 2
 fs.protected_hardlinks = 1
@@ -587,6 +603,36 @@ sysctl --system >/dev/null
 info "sysctl applied"
 
 # ===========================================================================
+# 5b) auditd (baseline audit rules)
+# ===========================================================================
+if [[ "$DO_AUDITD" == "Y" ]]; then
+    info "installing auditd with baseline rules..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y auditd audispd-plugins >/dev/null
+    install -d -m 0755 /etc/audit/rules.d
+    backup /etc/audit/rules.d/99-hardening.rules
+    cat > /etc/audit/rules.d/99-hardening.rules <<'EOF'
+# managed by harden-debian13.sh — baseline audit rules
+# identity & privilege files
+-w /etc/passwd -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d/ -p wa -k scope
+# ssh configuration
+-w /etc/ssh/sshd_config -p wa -k sshd
+-w /etc/ssh/sshd_config.d/ -p wa -k sshd
+# time changes & kernel module loads
+-w /etc/localtime -p wa -k time-change
+-w /sbin/insmod -p x -k modules
+-w /sbin/modprobe -p x -k modules
+EOF
+    systemctl enable --now auditd >/dev/null 2>&1 || true
+    augenrules --load >/dev/null 2>&1 || true
+    info "auditd active (baseline ruleset loaded)"
+fi
+
+# ===========================================================================
 # 6) misc
 # ===========================================================================
 if [[ "$DO_CUPS" == "Y" ]] && systemctl list-unit-files 2>/dev/null | grep -q '^cups'; then
@@ -600,6 +646,19 @@ if command -v timedatectl >/dev/null 2>&1; then
     timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -q yes \
         && info "time sync OK" || warn "time not synchronized — check chrony/systemd-timesyncd"
 fi
+
+# disable core dumps (complements fs.suid_dumpable), restrict cron dirs to root,
+# and lock the sshd drop-in dir to root-only
+install -d -m 0755 /etc/security/limits.d
+cat > /etc/security/limits.d/99-no-coredumps.conf <<'EOF'
+# managed by harden-debian13.sh
+* hard core 0
+EOF
+for d in /etc/crontab /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.d; do
+    [[ -e "$d" ]] && chmod og-rwx "$d"
+done
+[[ -d /etc/ssh/sshd_config.d ]] && chmod 700 /etc/ssh/sshd_config.d
+info "core dumps disabled; cron dirs restricted to root; sshd_config.d locked down"
 
 if [[ -n "$ADMIN_USER" ]]; then
     info "configuring passwordless sudo for $ADMIN_USER..."

@@ -10,8 +10,9 @@ Applied as drop-in config files (idempotent; existing files are backed up to
 `*.bak.<timestamp>` before any change):
 
 - **SSH** — key-only auth, no root login, `AuthenticationMethods publickey`,
-  `MaxAuthTries 3`, `LoginGraceTime 30`, `RequiredRSASize 3072`, strong MACs,
-  X11/agent/TCP forwarding and the Debian banner off, on a chosen port.
+  `MaxAuthTries 3`, `MaxSessions 4`, `LoginGraceTime 30`, `RequiredRSASize 3072`,
+  strong MACs, `LogLevel VERBOSE`, X11/agent/TCP forwarding and the Debian banner
+  off, on a chosen port.
   Validated with `sshd -t` and reloaded (never restarted), with rollback on error.
 - **ufw** — default-deny inbound, SSH scoped to your admin networks, optional
   web (80/443), scoped DNS (53), and a WireGuard UDP port.
@@ -19,10 +20,14 @@ Applied as drop-in config files (idempotent; existing files are backed up to
   Debian journalmatch, escalating bans, with `python3-systemd`.
 - **unattended-upgrades** — enabled with an auto-reboot window, optional
   security-only origins and failure email, plus `needrestart` in automatic mode.
-- **sysctl** — kernel/network hardening drop-in; `ip_forward` set per the box's role.
-- **misc** — disables CUPS, checks AppArmor and time sync, optional passwordless
-  sudo for an admin user (validated with `visudo`), optional Lynis audit, and an
-  optional [WGDashboard](https://github.com/donaldzou/WGDashboard) web UI install.
+- **sysctl** — kernel/network hardening drop-in (incl. `kernel.sysrq=0`); `ip_forward`
+  set per the box's role.
+- **auditd** — optional baseline audit ruleset watching identity/sudoers/sshd files,
+  time changes, and kernel module loads.
+- **misc** — disables core dumps, restricts cron dirs to root, locks the sshd drop-in
+  dir, disables CUPS, checks AppArmor and time sync, optional passwordless sudo for an
+  admin user (validated with `visudo`), optional Lynis audit, and an optional
+  [WGDashboard](https://github.com/donaldzou/WGDashboard) web UI install.
 
 **Not** handled: your SSH public keys (set those up yourself — the script disables
 passwords) and the WireGuard tunnel itself (interface + peers).
